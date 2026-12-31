@@ -1,0 +1,231 @@
+name: Build sea maps
+on:
+  push:
+    paths: [.github/workflows/sea.yml]
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency: sea
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - name: Get the tools
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download -R protomaps/go-pmtiles v1.31.2 -p '*Linux_x86_64.tar.gz' -O tool.tgz
+          tar xzf tool.tgz pmtiles
+          pip install --quiet --break-system-packages "shapely>=2" numpy pillow rasterio "pmtiles>=3.4"
+          curl -fsSL -o world.json https://cdn.jsdelivr.net/npm/world-atlas@2.0.2/countries-50m.json
+          curl -fsSL -o land.json https://cdn.jsdelivr.net/npm/world-atlas@2.0.2/land-10m.json
+          df -h . | tail -1
+      - name: Get the depths of the sea (4 GB)
+        run: |
+          B=https://dap.ceda.ac.uk/bodc/gebco/global
+          for Y in 2026 2025; do
+            for N in 1 2 3; do
+              if curl -fL --no-progress-meter -C - --retry 5 --retry-delay 20 --retry-all-errors -o gebco.zip "$B/gebco_$Y/ice_surface_elevation/geotiff/gebco_${Y}_geotiff.zip?download=1" && unzip -l gebco.zip | grep -q '\.tif'; then echo "$Y" > gebco.year; exit 0; fi
+              sleep 30
+            done
+            rm -f gebco.zip
+          done
+          echo "The depth data could not be downloaded"; exit 1
+      - name: Build and upload every country
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN: ${{ github.run_number }}
+        run: |
+          cat > sea.py <<'PY'
+          import datetime, io, json, math, os, re, subprocess, time, urllib.parse, urllib.request, zipfile
+          import numpy as np
+          import rasterio
+          from PIL import Image
+          from rasterio.features import rasterize
+          from rasterio.transform import from_origin
+          from rasterio.windows import from_bounds
+          from pmtiles.tile import TileType, Compression, zxy_to_tileid
+          from pmtiles.writer import Writer
+          from shapely import contains_xy, prepare
+          from shapely.geometry import shape, mapping, box, MultiPolygon, Point
+          from shapely.ops import unary_union
+          from shapely.validation import make_valid
+          # app code: number of the country (some maps also cover the coast next to it)
+          WANT = dict(sa=['682'], ae=['784'], qa=['634'], bh=['048'], kw=['414'], om=['512'], ye=['887'], iq=['368'],
+                      sy=['760'], jo=['400'], lb=['422'], ps=['275'], eg=['818'], ly=['434'], tn=['788'], dz=['012'],
+                      ma=['504', '732'], mr=['478', '732'], sd=['729'], so=['706', 'Somaliland'], dj=['262'], km=['174'])
+          OUT, IN = 1.0, 0.3                      # degrees: about 100 km out to sea, 30 km inland
+          W, S, E, N = -28, -16, 64, 41           # everything that is needed, for all countries
+          STEP = 240                              # depth cells in one degree
+          only = os.environ.get('ONLY', '').split()
+
+          def topo(path):
+              w = json.load(open(path)); sx, sy = w['transform']['scale']; tx, ty = w['transform']['translate']; arcs = []
+              for arc in w['arcs']:
+                  x = y = 0; line = []
+                  for dx, dy in arc:
+                      x += dx; y += dy; line.append((x * sx + tx, y * sy + ty))
+                  arcs.append(line)
+              def ring(ids):
+                  out = []
+                  for i in ids:
+                      part = arcs[i] if i >= 0 else arcs[~i][::-1]
+                      out += part[1:] if out else part
+                  return out
+              def geo(g):
+                  polys = [g['arcs']] if g['type'] == 'Polygon' else g['arcs']
+                  return make_valid(shape({'type': 'MultiPolygon', 'coordinates': [[ring(r) for r in p] for p in polys]}))
+              return w['objects'], geo
+          objects, geo = topo('world.json'); shapes = {}
+          for g in objects['countries']['geometries']:
+              if not g.get('type'): continue
+              for key in (g.get('id'), g['properties']['name']):
+                  if key: shapes[key] = geo(g)
+          objects, geo = topo('land.json'); g = objects['land']
+          land = unary_union([geo(x) for x in (g['geometries'] if g['type'] == 'GeometryCollection' else [g])]).intersection(box(W - 2, S - 2, E + 2, N + 2))
+
+          def area_of(ids):                       # sea near the country, and a strip of its coast
+              c = unary_union([shapes[i] for i in ids]); sea = c.buffer(OUT).difference(land)
+              coast = c.intersection(sea.buffer(IN)); a = unary_union([sea, coast]).buffer(0.02).simplify(0.01)
+              return MultiPolygon([p for p in (a.geoms if hasattr(a, 'geoms') else [a]) if p.geom_type == 'Polygon' and p.area > 1e-4]), sea
+
+          def depths():                           # one grid for the whole region, 0 = land, otherwise depth in metres
+              grid = np.zeros(((N - S) * STEP, (E - W) * STEP), dtype=np.int16); seen = 0
+              with zipfile.ZipFile('gebco.zip') as z:
+                  for name in [n for n in z.namelist() if n.lower().endswith('.tif')]:
+                      m = re.search(r'n(-?[\d.]+)_s(-?[\d.]+)_w(-?[\d.]+)_e(-?[\d.]+)\.tif', name)
+                      if m and (float(m[1]) <= S or float(m[2]) >= N or float(m[3]) >= E or float(m[4]) <= W): continue
+                      z.extract(name, 'tif')
+                      with rasterio.open('tif/' + name) as f:
+                          b = f.bounds; w, s, e, n = max(b.left, W), max(b.bottom, S), min(b.right, E), min(b.top, N)
+                          if w < e and s < n:
+                              if abs(f.res[0] * STEP - 1) > 1e-6: raise SystemExit(f'Unexpected depth grid: {f.res}')
+                              part = f.read(1, window=from_bounds(w, s, e, n, f.transform).round_offsets().round_lengths())
+                              r, c = round((N - n) * STEP), round((w - W) * STEP); grid[r:r + part.shape[0], c:c + part.shape[1]] = part; seen += part.size
+                      os.remove('tif/' + name)
+              if seen < grid.size * .99: raise SystemExit('Part of the depth grid is missing')
+              os.remove('gebco.zip')
+              # Dry land can lie below sea level, so ground well inside the coast is never sea
+              inside = land.buffer(-0.02); mask = rasterize([(p, 1) for p in inside.geoms], out_shape=grid.shape, transform=from_origin(W, N, 1 / STEP, 1 / STEP), dtype=np.uint8)
+              d = np.where((grid < 0) & (mask == 0), -grid.astype(np.int32), 0).astype(np.uint16); print(f'Depths ready: {(d > 0).mean():.0%} of the region is sea, deepest {d.max()} m', flush=True)
+              return d
+
+          def lonlat(z, x, y, px=256):
+              k = 2 ** z; q = (np.arange(px) + .5) / px
+              return (x + q) / k * 360 - 180, np.degrees(np.arctan(np.sinh(np.pi * (1 - 2 * (y + q) / k))))
+          def depth_tiles(d, area, path, top=9, low=5):      # each pixel: red * 256 + green = metres, blue 255 = sea
+              b = area.bounds; k = 2 ** top; prepare(area); level = {}
+              fx = lambda lon: int((lon + 180) / 360 * k); fy = lambda lat: int((1 - math.asinh(math.tan(math.radians(lat))) / math.pi) / 2 * k)
+              for x in range(fx(b[0]), fx(b[2]) + 1):
+                  for y in range(fy(b[3]), fy(b[1]) + 1):
+                      lon, lat = lonlat(top, x, y)
+                      if not area.intersects(box(lon[0], lat[-1], lon[-1], lat[0])): continue
+                      c = np.floor((lon - W) * STEP).astype(int); r = np.floor((N - lat) * STEP).astype(int); a = np.zeros((256, 256), np.uint16)
+                      okc = (c >= 0) & (c < d.shape[1]); okr = (r >= 0) & (r < d.shape[0]); a[np.ix_(okr, okc)] = d[np.ix_(r[okr], c[okc])]
+                      if a.any(): level[(x, y)] = a
+              tiles = {}
+              for z in range(top, low - 1, -1):
+                  up = {}
+                  for (x, y), a in level.items():
+                      rgb = np.zeros((256, 256, 3), np.uint8); rgb[..., 0] = a >> 8; rgb[..., 1] = a & 255; rgb[..., 2] = np.where(a > 0, 255, 0)
+                      o = io.BytesIO(); Image.fromarray(rgb).save(o, 'WEBP', lossless=True, exact=True, method=6); tiles[(z, x, y)] = o.getvalue()
+                      # zooming out keeps the SHALLOWEST depth, so shallow places don't disappear
+                      q = np.where(a > 0, a, 65535).reshape(128, 2, 128, 2).min(axis=(1, 3)); u = up.setdefault((x // 2, y // 2), np.zeros((256, 256), np.uint16))
+                      i, j = (y % 2) * 128, (x % 2) * 128; u[i:i + 128, j:j + 128] = np.where(q == 65535, 0, q)
+                  level = up
+              with open(path, 'wb') as f:
+                  w = Writer(f)
+                  for t in sorted(tiles, key=lambda t: zxy_to_tileid(*t)): w.write_tile(zxy_to_tileid(*t), tiles[t])
+                  w.finalize({'tile_type': TileType.WEBP, 'tile_compression': Compression.NONE, 'min_zoom': low, 'max_zoom': top, 'min_lon_e7': int(b[0] * 1e7), 'min_lat_e7': int(b[1] * 1e7), 'max_lon_e7': int(b[2] * 1e7), 'max_lat_e7': int(b[3] * 1e7), 'center_zoom': 7, 'center_lon_e7': int((b[0] + b[2]) * 5e6), 'center_lat_e7': int((b[1] + b[3]) * 5e6)}, {})
+              return len(tiles)
+
+          # Overpass servers whose rules allow any project. One question at a time, with a pause between them.
+          SERVERS = ['https://overpass.private.coffee/api/interpreter', 'https://overpass.kumi.systems/api/interpreter']
+          def ask(area):
+              if os.environ.get('MARKS'): return json.load(open(os.environ['MARKS']))['elements']
+              b = area.bounds; bb = f'({b[1]:.3f},{b[0]:.3f},{b[3]:.3f},{b[2]:.3f})'
+              q = '[out:json][timeout:240][maxsize:536870912];(' + ''.join(f'{x}{bb};' for x in ('nwr["seamark:type"~"^(harbour|small_craft_facility|anchorage|light_|buoy_|beacon_|rock|wreck|obstruction|platform)"]', 'nwr["leisure"="marina"]', 'nwr["harbour"]["harbour"!="no"]', 'nwr["industrial"="port"]', 'nwr["man_made"="lighthouse"]', 'node["place"~"^(city|town)$"]')) + ');out center;'
+              for n in range(8):
+                  try:
+                      req = urllib.request.Request(SERVERS[n % len(SERVERS)], data=urllib.parse.urlencode({'data': q}).encode(), headers={'User-Agent': f"sahm-maps ({os.environ.get('GH_REPO', '')}, GitHub Actions)"})
+                      r = json.load(urllib.request.urlopen(req, timeout=300))
+                      if 'elements' in r and not (r.get('remark') or '').startswith('runtime error'): return r['elements']
+                      print('Overpass:', r.get('remark'))
+                  except Exception as e: print('Overpass:', e)
+                  time.sleep(30 * (n + 1))
+              raise SystemExit('The list of ports could not be downloaded')
+          def sort_of(t):
+              s = t.get('seamark:type', '')
+              if t.get('leisure') == 'marina' or s == 'small_craft_facility': return 'marina'
+              if s == 'harbour' or t.get('industrial') == 'port' or t.get('harbour', 'no') != 'no': return 'port'
+              if s.startswith('light_') or t.get('man_made') == 'lighthouse': return 'light'
+              for a, b in (('buoy_', 'buoy'), ('beacon_', 'beacon'), ('anchorage', 'anchor'), ('platform', 'rig')):
+                  if s.startswith(a): return b
+              if s in ('rock', 'wreck', 'obstruction'): return 'danger'
+              return t.get('place') if t.get('place') in ('city', 'town') else None
+          def marks(area, sea):
+              near = sea.buffer(0.15); prepare(area); prepare(near); out = []
+              for e in ask(area):
+                  t = e.get('tags') or {}; k = sort_of(t); p = e if 'lat' in e else e.get('center')
+                  if not k or not p: continue
+                  if not contains_xy(near if k in ('city', 'town') else area, p['lon'], p['lat']): continue
+                  name = t.get('name') or t.get('seamark:name') or ''; ar = t.get('name:ar') or (name if re.search('[\u0600-\u06ff]', name) else ''); en = t.get('name:en') or (name if not re.search('[\u0600-\u06ff]', name) else '')
+                  out.append([k, round(p['lat'], 5), round(p['lon'], 5), ar[:60], en[:60]])
+              out.sort(key=lambda m: not (m[3] or m[4])); keep = []; grid = {}
+              for m in out:                       # the same port is often drawn as a point and as an area
+                  r = 0.004 if m[0] in ('port', 'marina', 'light') else 0.0002; c = (m[0], int(m[1] / .01), int(m[2] / .01))
+                  if any(abs(q[1] - m[1]) < r and abs(q[2] - m[2]) < r and (not (m[3] or m[4]) or m[3:] == q[3:]) for i in (-1, 0, 1) for j in (-1, 0, 1) for q in grid.get((c[0], c[1] + i, c[2] + j), [])): continue
+                  grid.setdefault(c, []).append(m); keep.append(m)
+              return keep
+
+          def newest():
+              if os.environ.get('SOURCE'): return os.environ['SOURCE'], 'test'
+              for back in range(1, 9):
+                  day = (datetime.date.today() - datetime.timedelta(days=back)).strftime('%Y%m%d')
+                  url = f'https://build.protomaps.com/{day}.pmtiles'
+                  try:
+                      req = urllib.request.Request(url, headers={'Range': 'bytes=0-6', 'User-Agent': 'sahm-maps'})
+                      if urllib.request.urlopen(req, timeout=60).read(7) == b'PMTiles': return url, day
+                  except Exception as e: print(day, e)
+              raise SystemExit('No world map found')
+          def run(*cmd, tries=4):
+              for n in range(tries):
+                  if subprocess.run(cmd).returncode == 0: return
+                  print('Trying again:', *cmd[:3], flush=True); time.sleep(20 * (n + 1))
+              raise SystemExit('Failed: ' + ' '.join(cmd))
+
+          def main():
+              source, day = newest(); year = open('gebco.year').read().strip(); tag = f"sea-{day}-{os.environ['RUN']}"
+              print('World map:', source, 'depths: GEBCO', year, 'release:', tag, flush=True)
+              note = f'Sea maps for Fish Nets Pro. NOT FOR NAVIGATION. Depths: GEBCO Compilation Group ({year}) GEBCO_{year} Grid, 15 arc-second cells, changed and simplified. Map and marks (c) OpenStreetMap contributors, ODbL. Built with Protomaps.'
+              d = depths(); run('gh', 'release', 'create', tag, '--draft', '--latest=false', '--title', f'Sea maps {day}', '--notes', note)
+              index = {'version': 1, 'date': day, 'tag': tag, 'maps': {}}
+              for code, ids in WANT.items():
+                  if only and code not in only: continue
+                  area, sea = area_of(ids); json.dump(mapping(area), open('area.json', 'w'))
+                  for f in ('base.pmtiles', 'depth.pmtiles'):
+                      if os.path.exists(f): os.remove(f)
+                  run('./pmtiles', 'extract', source, 'base.pmtiles', '--region=area.json', '--maxzoom=14', '--quiet')
+                  n = depth_tiles(d, area, 'depth.pmtiles'); m = marks(area, sea); text = json.dumps({'v': 1, 'marks': m}, ensure_ascii=False, separators=(',', ':')).encode()
+                  if not n: raise SystemExit(f'{code}: no depths')
+                  # One download: the map, then the depths, then the marks. The index says where each part starts.
+                  name = f'{code}-sea-{day}.pmtiles'; a, b = os.path.getsize('base.pmtiles'), os.path.getsize('depth.pmtiles')
+                  with open(name, 'wb') as out:
+                      for f in ('base.pmtiles', 'depth.pmtiles'): out.write(open(f, 'rb').read())
+                      out.write(text)
+                  size = os.path.getsize(name)
+                  if size != a + b + len(text) or open(name, 'rb').read(7) != b'PMTiles' or size > 1_990_000_000: raise SystemExit(f'{name} is broken: {size}')
+                  run('gh', 'release', 'upload', tag, name, '--clobber')
+                  index['maps'][code] = {'file': name, 'size': size, 'parts': {'depth': [a, b], 'marks': [a + b, len(text)]}}
+                  kinds = {k: sum(1 for x in m if x[0] == k) for k in sorted({x[0] for x in m})}
+                  print(f'{code}: {size / 1e6:.1f} MB (map {a / 1e6:.1f}, depths {b / 1e6:.1f}), {kinds}', flush=True); os.remove(name); time.sleep(0 if os.environ.get('MARKS') else 5)
+              json.dump(index, open('sea.json', 'w'), indent=1); run('gh', 'release', 'edit', tag, '--draft=false', '--latest=false')
+              # The app reads this small list from a release that always has the same name
+              if subprocess.run(['gh', 'release', 'view', 'sea']).returncode: run('gh', 'release', 'create', 'sea', '--latest=false', '--title', 'Sea map list', '--notes', note)
+              run('gh', 'release', 'upload', 'sea', 'sea.json', '--clobber')
+              print(f"Done. {len(index['maps'])} countries, {sum(m['size'] for m in index['maps'].values()) / 1e6:.0f} MB in total")
+          if __name__ == '__main__': main()
+          PY
+          python3 sea.py
